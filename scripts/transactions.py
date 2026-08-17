@@ -1,4 +1,5 @@
 import logging
+from typing import Optional
 
 from .connection import get_connection
 
@@ -75,118 +76,116 @@ def create_ride_with_payment(
         ROLLBACK
     """
 
-    logger.info("========== SUCCESSFUL TRANSACTION ==========")
-    logger.info("BEGIN")
+    logger.info("========== SUCCESSFUL TRANSACTION (explicit commit) ==========")
+
+    ride_id: Optional[int] = None
 
     try:
+        # Explicit transaction control so the commit is visible
+        conn.autocommit = False
 
-        with conn:
+        cur = conn.cursor()
 
-            with conn.cursor() as cur:
+        # 1. Generate ride id
+        ride_id = get_next_ride_id(cur)
 
-                # --------------------------------------------------
-                # 1. Generate synthetic ride_id
-                # --------------------------------------------------
+        logger.info("BEGIN TRANSACTION — ride_id=%s", ride_id)
 
-                ride_id = get_next_ride_id(cur)
+        # 2. Insert ride (parameterized)
+        cur.execute(
+            """
+            INSERT INTO Rides (
+                ride_id,
+                vendor_id,
+                pickup_datetime,
+                dropoff_datetime,
+                trip_distance,
+                pu_location_id,
+                do_location_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s);
+            """,
+            (
+                ride_id,
+                vendor_id,
+                pickup_datetime,
+                dropoff_datetime,
+                trip_distance,
+                pu_location_id,
+                do_location_id,
+            ),
+        )
 
-                logger.info(
-                    "Generated ride_id=%s",
-                    ride_id,
-                )
+        logger.info("Inserted ride ride_id=%s (uncommitted)", ride_id)
 
-                # --------------------------------------------------
-                # 2. Insert ride
-                # --------------------------------------------------
+        # 3. Insert payment (parameterized)
+        cur.execute(
+            """
+            INSERT INTO Payments (
+                ride_id,
+                payment_type,
+                fare_amount,
+                extra,
+                mta_tax,
+                tip_amount,
+                tolls_amount,
+                improvement_surcharge,
+                total_amount,
+                cbd_congestion_fee
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING payment_id;
+            """,
+            (
+                ride_id,
+                payment_type,
+                fare_amount,
+                extra,
+                mta_tax,
+                tip_amount,
+                tolls_amount,
+                improvement_surcharge,
+                total_amount,
+                cbd_congestion_fee,
+            ),
+        )
 
-                cur.execute(
-                    """
-                    INSERT INTO Rides (
-                        ride_id,
-                        vendor_id,
-                        pickup_datetime,
-                        dropoff_datetime,
-                        trip_distance,
-                        pu_location_id,
-                        do_location_id
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s);
-                    """,
-                    (
-                        ride_id,
-                        vendor_id,
-                        pickup_datetime,
-                        dropoff_datetime,
-                        trip_distance,
-                        pu_location_id,
-                        do_location_id,
-                    ),
-                )
+        payment_id = cur.fetchone()[0]
 
-                logger.info(
-                    "Created ride with ride_id=%s",
-                    ride_id,
-                )
+        logger.info(
+            "Inserted payment payment_id=%s for ride_id=%s (uncommitted)",
+            payment_id,
+            ride_id,
+        )
 
-                # --------------------------------------------------
-                # 3. Insert payment
-                # --------------------------------------------------
+        # Explicit commit
+        conn.commit()
 
-                cur.execute(
-                    """
-                    INSERT INTO Payments (
-                        ride_id,
-                        payment_type,
-                        fare_amount,
-                        extra,
-                        mta_tax,
-                        tip_amount,
-                        tolls_amount,
-                        improvement_surcharge,
-                        total_amount,
-                        cbd_congestion_fee
-                    )
-                    VALUES (
-                        %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s
-                    )
-                    RETURNING payment_id;
-                    """,
-                    (
-                        ride_id,
-                        payment_type,
-                        fare_amount,
-                        extra,
-                        mta_tax,
-                        tip_amount,
-                        tolls_amount,
-                        improvement_surcharge,
-                        total_amount,
-                        cbd_congestion_fee,
-                    ),
-                )
+        logger.info(
+            "COMMIT successful — transaction persisted (ride_id=%s, payment_id=%s)",
+            ride_id,
+            payment_id,
+        )
 
-                payment_id = cur.fetchone()[0]
-
-                logger.info(
-                    "Created payment with payment_id=%s " "for ride_id=%s",
-                    payment_id,
-                    ride_id,
-                )
-
-            # --------------------------------------------------
-            # 4. COMMIT
-            # --------------------------------------------------
-
-            logger.info("COMMIT successful — transaction persisted.")
+        cur.close()
 
         return ride_id
 
-    except Exception:
-
-        logger.exception("ROLLBACK — transaction failed.")
+    except Exception as exc:
+        # Explicit rollback
+        try:
+            conn.rollback()
+            logger.info("ROLLBACK executed due to error: %s", exc)
+        except Exception:
+            logger.exception("Failed to rollback transaction")
 
         raise
+    finally:
+        # Restore autocommit behaviour for callers
+        try:
+            conn.autocommit = True
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------
@@ -207,114 +206,106 @@ def demonstrate_failed_transaction(conn):
     the successfully inserted ride is also removed.
     """
 
-    logger.info("========== FAILED TRANSACTION ==========")
-    logger.info("BEGIN")
+    logger.info("========== FAILED TRANSACTION (explicit rollback) ==========")
 
-    ride_id = None
+    ride_id: Optional[int] = None
 
     try:
+        conn.autocommit = False
+        cur = conn.cursor()
 
-        with conn:
+        ride_id = get_next_ride_id(cur)
+        logger.info("BEGIN TRANSACTION — ride_id=%s", ride_id)
 
-            with conn.cursor() as cur:
+        # Insert ride
+        cur.execute(
+            """
+            INSERT INTO Rides (
+                ride_id,
+                vendor_id,
+                pickup_datetime,
+                dropoff_datetime,
+                trip_distance,
+                pu_location_id,
+                do_location_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s);
+            """,
+            (
+                ride_id,
+                1,
+                "2026-08-17 11:00:00",
+                "2026-08-17 11:15:00",
+                3.0,
+                239,
+                238,
+            ),
+        )
 
-                # --------------------------------------------------
-                # 1. Generate ride_id
-                # --------------------------------------------------
+        logger.info("Inserted ride ride_id=%s (uncommitted)", ride_id)
 
-                ride_id = get_next_ride_id(cur)
+        # Deliberately cause a failure by *missing* payment method
+        # We'll pass None for payment_type. If the DB allows NULL, we
+        # simulate an application-level validation failure afterwards
+        # so that the transaction is rolled back and demonstrated.
+        logger.info(
+            "Attempting payment with missing payment_type (None) to force rollback"
+        )
 
-                logger.info(
-                    "Generated ride_id=%s",
-                    ride_id,
-                )
+        cur.execute(
+            """
+            INSERT INTO Payments (
+                ride_id,
+                payment_type,
+                fare_amount,
+                extra,
+                mta_tax,
+                tip_amount,
+                tolls_amount,
+                improvement_surcharge,
+                total_amount,
+                cbd_congestion_fee
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+            """,
+            (
+                ride_id,
+                None,
+                20.00,
+                1.00,
+                0.50,
+                2.00,
+                0.00,
+                1.00,
+                24.50,
+                0.00,
+            ),
+        )
 
-                # --------------------------------------------------
-                # 2. Insert ride
-                # --------------------------------------------------
-
-                cur.execute(
-                    """
-                    INSERT INTO Rides (
-                        ride_id,
-                        vendor_id,
-                        pickup_datetime,
-                        dropoff_datetime,
-                        trip_distance,
-                        pu_location_id,
-                        do_location_id
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s);
-                    """,
-                    (
-                        ride_id,
-                        1,
-                        "2026-08-17 11:00:00",
-                        "2026-08-17 11:15:00",
-                        3.0,
-                        239,
-                        238,
-                    ),
-                )
-
-                logger.info(
-                    "Ride created inside transaction: " "ride_id=%s",
-                    ride_id,
-                )
-
-                # --------------------------------------------------
-                # 3. Deliberately cause database error
-                # --------------------------------------------------
-
-                logger.info("Attempting payment with invalid " "payment_type=999...")
-
-                cur.execute(
-                    """
-                    INSERT INTO Payments (
-                        ride_id,
-                        payment_type,
-                        fare_amount,
-                        extra,
-                        mta_tax,
-                        tip_amount,
-                        tolls_amount,
-                        improvement_surcharge,
-                        total_amount,
-                        cbd_congestion_fee
-                    )
-                    VALUES (
-                        %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s
-                    );
-                    """,
-                    (
-                        ride_id,
-                        999,
-                        20.00,
-                        1.00,
-                        0.50,
-                        2.00,
-                        0.00,
-                        1.00,
-                        24.50,
-                        0.00,
-                    ),
-                )
+        # If database accepted NULL for payment_type we still want to
+        # demonstrate rollback due to missing payment method (application
+        # validation failure).
+        raise ValueError("Simulated missing payment method — triggering rollback")
 
     except Exception as error:
+        # Ensure rollback is explicit and visible
+        try:
+            conn.rollback()
+            logger.error(
+                "ROLLBACK executed — ride_id=%s was not persisted. Error: %s",
+                ride_id,
+                error,
+            )
+        except Exception:
+            logger.exception("Failed to rollback transaction")
 
-        logger.error(
-            "Transaction failed: %s",
-            error,
-        )
-
-        logger.info(
-            "ROLLBACK — ride_id=%s was not persisted.",
-            ride_id,
-        )
-
-        # The exception leaving `with conn:` has already
-        # caused the transaction to roll back.
+        # Re-raise so callers/tests see the failure
+        raise
+    finally:
+        try:
+            conn.autocommit = True
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------
@@ -336,125 +327,90 @@ def demonstrate_deliberate_rollback(conn):
     ride_id = None
 
     try:
+        # We'll reuse the explicit transaction pattern here so the
+        # deliberate rollback is visible to observers.
+        conn.autocommit = False
+        cur = conn.cursor()
 
-        with conn:
+        ride_id = get_next_ride_id(cur)
 
-            with conn.cursor() as cur:
+        logger.info("BEGIN TRANSACTION — ride_id=%s", ride_id)
 
-                # --------------------------------------------------
-                # 1. Generate ride_id
-                # --------------------------------------------------
+        cur.execute(
+            """
+            INSERT INTO Rides (
+                ride_id,
+                vendor_id,
+                pickup_datetime,
+                dropoff_datetime,
+                trip_distance,
+                pu_location_id,
+                do_location_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s);
+            """,
+            (
+                ride_id,
+                1,
+                "2026-08-17 12:00:00",
+                "2026-08-17 12:15:00",
+                4.0,
+                239,
+                238,
+            ),
+        )
 
-                ride_id = get_next_ride_id(cur)
+        logger.info("Inserted ride ride_id=%s (uncommitted)", ride_id)
 
-                logger.info(
-                    "Generated ride_id=%s",
-                    ride_id,
-                )
+        cur.execute(
+            """
+            SELECT ride_id FROM Rides WHERE ride_id = %s;
+            """,
+            (ride_id,),
+        )
 
-                # --------------------------------------------------
-                # 2. Insert ride
-                # --------------------------------------------------
+        result = cur.fetchone()
 
-                cur.execute(
-                    """
-                    INSERT INTO Rides (
-                        ride_id,
-                        vendor_id,
-                        pickup_datetime,
-                        dropoff_datetime,
-                        trip_distance,
-                        pu_location_id,
-                        do_location_id
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s);
-                    """,
-                    (
-                        ride_id,
-                        1,
-                        "2026-08-17 12:00:00",
-                        "2026-08-17 12:15:00",
-                        4.0,
-                        239,
-                        238,
-                    ),
-                )
+        if result:
+            logger.info("Ride %s exists inside the current transaction.", ride_id)
 
-                logger.info(
-                    "Ride inserted temporarily: ride_id=%s",
-                    ride_id,
-                )
+        logger.info("Deliberately rolling back transaction...")
+        conn.rollback()
+        logger.info("ROLLBACK successful.")
 
-                # --------------------------------------------------
-                # 3. Verify inside transaction
-                # --------------------------------------------------
+        # Verify after rollback
+        cur.execute(
+            """
+            SELECT ride_id FROM Rides WHERE ride_id = %s;
+            """,
+            (ride_id,),
+        )
 
-                cur.execute(
-                    """
-                    SELECT ride_id
-                    FROM Rides
-                    WHERE ride_id = %s;
-                    """,
-                    (ride_id,),
-                )
+        result = cur.fetchone()
 
-                result = cur.fetchone()
-
-                if result:
-
-                    logger.info(
-                        "Ride %s exists inside " "the current transaction.",
-                        ride_id,
-                    )
-
-                # --------------------------------------------------
-                # 4. Deliberate rollback
-                # --------------------------------------------------
-
-                logger.info("No error occurred.")
-
-                logger.info("Deliberately rolling back transaction...")
-
-                conn.rollback()
-
-                logger.info("ROLLBACK successful.")
-
-        # --------------------------------------------------
-        # 5. Verify after rollback
-        # --------------------------------------------------
-
-        with conn.cursor() as cur:
-
-            cur.execute(
-                """
-                SELECT ride_id
-                FROM Rides
-                WHERE ride_id = %s;
-                """,
-                (ride_id,),
+        if result is None:
+            logger.info(
+                "Verification successful — ride_id=%s no longer exists.", ride_id
+            )
+        else:
+            logger.error(
+                "Rollback verification failed — ride still present: %s", ride_id
             )
 
-            result = cur.fetchone()
-
-            if result is None:
-
-                logger.info(
-                    "Verification successful — " "ride_id=%s no longer exists.",
-                    ride_id,
-                )
-
-            else:
-
-                logger.error("Rollback verification failed.")
+        cur.close()
 
     except Exception as error:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
-        conn.rollback()
-
-        logger.exception(
-            "Rollback demonstration failed: %s",
-            error,
-        )
+        logger.exception("Rollback demonstration failed: %s", error)
+    finally:
+        try:
+            conn.autocommit = True
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------

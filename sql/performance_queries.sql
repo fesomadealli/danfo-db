@@ -1,5 +1,5 @@
 -- =====================================================
--- PERFORMANCE AFTER INDEXES
+-- PERFORMANCE BEFORE & AFTER INDEXES
 -- =====================================================
 
 EXPLAIN ANALYZE
